@@ -116,35 +116,22 @@ def count_tokens(text: str) -> int:
 def get_ist_time_context() -> str:
     ist = pytz.timezone("Asia/Kolkata")
     now = datetime.now(ist)
-    today_str = now.strftime("%A, %B %d, %Y")
+    today_str = now.strftime("%A, %b %d")
     time_str  = now.strftime("%I:%M %p")
-    days_lines = []
-    for i in range(7):
-        day   = now + timedelta(days=i)
-        label = "Today" if i == 0 else ("Tomorrow" if i == 1 else day.strftime("%A"))
-        days_lines.append(f"  {label}: {day.strftime('%A %d %B %Y')} → ISO {day.strftime('%Y-%m-%d')}")
-    days_block = "\n".join(days_lines)
     return (
         f"\n\n[SYSTEM CONTEXT]\n"
-        f"Current date & time: {today_str} at {time_str} IST\n"
-        f"Resolve ALL relative day references using this table:\n{days_block}\n"
-        f"Always use ISO dates when calling save_booking_intent. Appointments in IST (+05:30).]"
+        f"Today: {today_str}, {time_str} IST. "
+        f"Use ISO dates for 'save_booking_intent'. All times in IST.]"
     )
 
 
 # ── Language presets ──────────────────────────────────────────────────────────
 LANGUAGE_PRESETS = {
-    "hinglish":    {"label": "Hinglish (Hindi+English)", "tts_language": "hi-IN", "tts_voice": "kavya",  "instruction": "Speak in natural Hinglish — mix Hindi and English like educated Indians do. Default to Hindi but use English words when more natural."},
-    "hindi":       {"label": "Hindi",                   "tts_language": "hi-IN", "tts_voice": "ritu",   "instruction": "Speak only in pure Hindi. Avoid English words wherever a Hindi equivalent exists."},
-    "english":     {"label": "English (India)",         "tts_language": "en-IN", "tts_voice": "dev",    "instruction": "Speak only in Indian English with a warm, professional tone."},
-    "tamil":       {"label": "Tamil",                   "tts_language": "ta-IN", "tts_voice": "priya",  "instruction": "Speak only in Tamil. Use standard spoken Tamil for a professional context."},
-    "telugu":      {"label": "Telugu",                  "tts_language": "te-IN", "tts_voice": "kavya",  "instruction": "Speak only in Telugu. Use clear, polite spoken Telugu."},
-    "gujarati":    {"label": "Gujarati",                "tts_language": "gu-IN", "tts_voice": "rohan",  "instruction": "Speak only in Gujarati. Use polite, professional Gujarati."},
-    "bengali":     {"label": "Bengali",                 "tts_language": "bn-IN", "tts_voice": "neha",   "instruction": "Speak only in Bengali (Bangla). Use standard, polite spoken Bengali."},
-    "marathi":     {"label": "Marathi",                 "tts_language": "mr-IN", "tts_voice": "shubh",  "instruction": "Speak only in Marathi. Use polite, standard spoken Marathi."},
-    "kannada":     {"label": "Kannada",                 "tts_language": "kn-IN", "tts_voice": "rahul",  "instruction": "Speak only in Kannada. Use clear, professional spoken Kannada."},
-    "malayalam":   {"label": "Malayalam",               "tts_language": "ml-IN", "tts_voice": "ritu",   "instruction": "Speak only in Malayalam. Use polite, professional spoken Malayalam."},
-    "multilingual":{"label": "Multilingual (Auto)",     "tts_language": "hi-IN", "tts_voice": "kavya",  "instruction": "Detect the caller's language from their first message and reply in that SAME language for the entire call. Supported: Hindi, Hinglish, English, Tamil, Telugu, Gujarati, Bengali, Marathi, Kannada, Malayalam. Switch if caller switches."},
+    "hinglish":    {"tts_language": "hi-IN", "tts_voice": "kavya", "instruction": "Speak natural Hinglish. Default to Hindi, use English words when natural."},
+    "hindi":       {"tts_language": "hi-IN", "tts_voice": "kavya", "instruction": "Speak pure Hindi."},
+    "english":     {"tts_language": "en-IN", "tts_voice": "kavya", "instruction": "Speak Indian English, warm and professional."},
+    "telugu":      {"tts_language": "te-IN", "tts_voice": "kavya", "instruction": "Speak polite Telugu."},
+    "multilingual":{"tts_language": "hi-IN", "tts_voice": "kavya", "instruction": "Detect caller's language and reply in the same. Stay in 'kavya' personality regardless of language."}
 }
 
 def get_language_instruction(lang_preset: str) -> str:
@@ -342,6 +329,14 @@ async def entrypoint(ctx: JobContext):
     await ctx.connect()
     logger.info(f"[ROOM] Connected: {ctx.room.name}")
 
+    # Fallback to room name immediately if possible
+    phone_from_room = "unknown"
+    if ctx.room.name:
+        m = re.search(r"\+?\d{10,15}", ctx.room.name)
+        if m:
+            phone_from_room = m.group()
+            logger.info(f"[CALL-START] Pre-extracted phone from room name: {phone_from_room}")
+
 # ── Extract caller info (Improved) ────────────────────────────────────
     phone_number = None
     caller_name  = ""
@@ -356,7 +351,9 @@ async def entrypoint(ctx: JobContext):
             pass
 
     # 2. Extract from Remote Participants (SIP attributes)
+    active_identity = "unknown"
     for identity, participant in ctx.room.remote_participants.items():
+        active_identity = identity
         if participant.name and participant.name not in ("", "Caller", "Unknown"):
             caller_name = participant.name
         
@@ -375,8 +372,22 @@ async def entrypoint(ctx: JobContext):
             if m:
                 phone_number = m.group()
 
-    caller_phone = phone_number or "unknown"
-    logger.info(f"[CALL-START] Phone: {caller_phone} | Name: {caller_name}")
+    # 4. Final Fallback: Parse from room name
+    if not phone_number and ctx.room.name:
+        m = re.search(r"\+?\d{10,15}", ctx.room.name)
+        if m:
+            phone_number = m.group()
+            logger.info(f"[CALL-START] Extracted phone from room name: {phone_number}")
+
+    # Normalize phone for DB/Logic (keep +)
+    caller_phone = ''.join(filter(str.isdigit, str(phone_number or phone_from_room)))
+    if not caller_phone or caller_phone == "":
+        caller_phone = "unknown"
+    
+    if (phone_number or phone_from_room) and "+" in str(phone_number or phone_from_room) and caller_phone != "unknown":
+        caller_phone = f"+{caller_phone}"
+    
+    logger.info(f"[CALL-START] ID: {active_identity} | Phone: {caller_phone} | Name: {caller_name}")
 
     # ── Rate limiting (#37) ───────────────────────────────────────────────
     if is_rate_limited(caller_phone):
@@ -385,7 +396,8 @@ async def entrypoint(ctx: JobContext):
 
     # ── Load config ───────────────────────────────────────────────────────
     live_config   = get_live_config(caller_phone)
-    delay_setting = live_config.get("stt_min_endpointing_delay", 0.05)
+    delay_setting = live_config.get("stt_min_endpointing_delay", 0.3)
+    silence_setting = live_config.get("min_silence_duration", 0.8)
     llm_model     = live_config.get("llm_model", "gpt-4o-mini")
     llm_provider  = live_config.get("llm_provider", "openai")
     tts_voice     = live_config.get("tts_voice", "kavya")
@@ -431,8 +443,9 @@ async def entrypoint(ctx: JobContext):
 
     # ── Instantiate tools ─────────────────────────────────────────────────
     agent_tools = AgentTools(caller_phone=caller_phone, caller_name=caller_name)
+    # Use clean digits for identity to prevent byte index panics in the rust layer (#IdentityFix)
     agent_tools._sip_identity = (
-        f"sip_{caller_phone.replace('+','')}" if phone_number else "inbound_caller"
+        f"sip_{caller_phone.replace('+', '')}" if caller_phone != "unknown" else "inbound_caller"
     )
     agent_tools.ctx_api   = ctx.api
     agent_tools.room_name = ctx.room.name
@@ -477,6 +490,9 @@ async def entrypoint(ctx: JobContext):
                 flush_signal=True,
                 sample_rate=16000,
             )
+            # Apply VAD threshold if supported by the plugin configuration
+            if hasattr(agent_stt, 'vad_threshold'):
+                agent_stt.vad_threshold = float(live_config.get("stt_vad_threshold", 0.5))
     else:
         agent_stt = sarvam.STT(
             language=stt_language,      # "unknown" = auto-detect (#20)
@@ -485,6 +501,9 @@ async def entrypoint(ctx: JobContext):
             flush_signal=True,
             sample_rate=16000,          # force 16kHz (#1)
         )
+        # Apply VAD threshold if supported by the plugin configuration
+        if hasattr(agent_stt, 'vad_threshold'):
+            agent_stt.vad_threshold = float(live_config.get("stt_vad_threshold", 0.5))
         logger.info("[STT] Using Sarvam Saaras v3")
 
     # ── Build TTS (#2 24kHz, #10 ElevenLabs) ────────────────────────────
@@ -551,7 +570,7 @@ async def entrypoint(ctx: JobContext):
         llm=agent_llm,
         tts=agent_tts,
         turn_detection="stt",
-        min_endpointing_delay=float(delay_setting),  # 0.05 default (#6)
+        min_endpointing_delay=float(delay_setting),
         allow_interruptions=True,
     )
 
@@ -559,10 +578,13 @@ async def entrypoint(ctx: JobContext):
 
     # ── TTS pre-warm (#12) ────────────────────────────────────────────────
     try:
-        await session.tts.prewarm()
-        logger.info("[TTS] Pre-warmed successfully")
+        if session.tts and getattr(session.tts, "prewarm", None) and callable(session.tts.prewarm):
+            await session.tts.prewarm()
+            logger.info("[TTS] Pre-warmed successfully")
+        else:
+            logger.debug("[TTS] Pre-warm not supported by plugin")
     except Exception as e:
-        logger.debug(f"[TTS] Pre-warm skipped: {e}")
+        logger.debug(f"[TTS] Pre-warm error: {e}")
 
     logger.info("[AGENT] Session live — waiting for caller audio.")
     call_start_time = datetime.now()
@@ -621,12 +643,15 @@ async def entrypoint(ctx: JobContext):
         try:
             sb = db.get_supabase()
             if sb:
-                sb.table("call_transcripts").insert({
-                    "call_room_id": ctx.room.name,
-                    "phone":        caller_phone,
-                    "role":         role,
-                    "content":      content,
-                }).execute()
+                await asyncio.get_event_loop().run_in_executor(
+                    None,
+                    lambda: sb.table("call_transcripts").insert({
+                        "call_room_id": ctx.room.name,
+                        "phone":        caller_phone,
+                        "role":         role,
+                        "content":      content,
+                    }).execute()
+                )
         except Exception as e:
             logger.debug(f"[TRANSCRIPT-STREAM] {e}")
 
@@ -649,9 +674,10 @@ async def entrypoint(ctx: JobContext):
         logger.info(f"[INTERRUPT] Agent interrupted. Total: {interrupt_count}")
 
     FILLER_WORDS = {
-        "okay.", "okay", "ok", "uh", "hmm", "hm", "yeah", "yes",
-        "no", "um", "ah", "oh", "right", "sure", "fine", "good",
-        "haan", "han", "theek", "theek hai", "accha", "ji", "ha",
+        "okay.", "okay", "ok", "uh", "uhh", "hmm", "hm", "yeah", "yes",
+        "no", "um", "umm", "ah", "oh", "right", "sure", "fine", "good",
+        "haan", "han", "theek", "theek hai", "accha", "ji", "ha", "ante",
+        "yeah yeah", "sure sure", "hmm hmm",
     }
 
     @session.on("user_speech_committed")
@@ -685,19 +711,39 @@ async def entrypoint(ctx: JobContext):
                 )
             )
 
+    @ctx.room.on("participant_connected")
+    def on_participant_connected(participant):
+        nonlocal caller_phone, caller_name
+        logger.info(f"[CONNECT] Participant joined: {participant.identity}")
+        if caller_phone == "unknown":
+            # Try to re-extract info
+            attr = participant.attributes or {}
+            phone = attr.get("sip.phoneNumber") or attr.get("phoneNumber") or attr.get("phone")
+            if not phone and "+" in participant.identity:
+                m = re.search(r"\+\d{7,15}", participant.identity)
+                if m: phone = m.group()
+            if phone:
+                caller_phone = ''.join(filter(str.isdigit, phone))
+                if "+" in phone: caller_phone = f"+{caller_phone}"
+                logger.info(f"[CONNECT] Updated Phone: {caller_phone}")
+
     @ctx.room.on("participant_disconnected")
     def on_participant_disconnected(participant):
         global agent_is_speaking
         logger.info(f"[HANGUP] Participant disconnected: {participant.identity}")
         agent_is_speaking = False
-        asyncio.create_task(unified_shutdown_hook(ctx))
 
     # ══════════════════════════════════════════════════════════════════════
     # POST-CALL SHUTDOWN HOOK
     # ══════════════════════════════════════════════════════════════════════
 
     async def unified_shutdown_hook(shutdown_ctx: JobContext):
-        logger.info("[SHUTDOWN] Sequence started.")
+        nonlocal caller_phone
+        # Ensure caller_phone is not malformed during shutdown processing
+        if not caller_phone or caller_phone == "unknown":
+            caller_phone = "unknown"
+            
+        logger.info(f"[SHUTDOWN] Sequence started for {caller_phone}")
 
         duration = int((datetime.now() - call_start_time).total_seconds())
 
@@ -815,7 +861,7 @@ async def entrypoint(ctx: JobContext):
                     None,
                     lambda: httpx.post(_n8n_url, json={
                         "event":        "call_completed",
-                        "phone":        caller_phone,
+                        "phone":        ''.join(filter(str.isdigit, str(caller_phone))),
                         "caller_name":  agent_tools.caller_name,
                         "duration":     duration,
                         "booked":       bool(agent_tools.booking_intent),
@@ -830,9 +876,10 @@ async def entrypoint(ctx: JobContext):
                 logger.warning(f"[N8N] Webhook failed: {e}")
 
         # Save to Supabase
+        db_phone = ''.join(filter(str.isdigit, str(caller_phone)))
         from db import save_call_log
         save_call_log(
-            phone=caller_phone,
+            phone=db_phone,
             duration=duration,
             transcript=transcript_text,
             summary=booking_status_msg,

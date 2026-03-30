@@ -18,7 +18,7 @@ def get_cal_creds() -> dict:
 
 # ─── Cal.com: Get available slots ─────────────────────────────────────────────
 
-def get_available_slots(date_str: str) -> list:
+async def get_available_slots(date_str: str) -> list:
     """
     Fetch open slots for a given date from Cal.com OR Google Calendar,
     depending on which is configured.
@@ -29,42 +29,52 @@ def get_available_slots(date_str: str) -> list:
     gcal_creds = os.environ.get("GOOGLE_SERVICE_ACCOUNT_FILE", "google_creds.json")
     if gcal_id and os.path.exists(gcal_creds):
         try:
-            return _get_slots_gcal(date_str, gcal_id, gcal_creds)
+            return await _get_slots_gcal(date_str, gcal_id, gcal_creds)
         except Exception as e:
             logger.warning(f"[GCAL] Falling back to Cal.com: {e}")
 
     # Default: Cal.com
-    return _get_slots_calcom(date_str)
+    return await _get_slots_calcom(date_str)
 
 
-def _get_slots_calcom(date_str: str) -> list:
+async def _get_slots_calcom(date_str: str) -> list:
     creds = get_cal_creds()
     try:
-        resp = requests.get(
-            f"{CAL_BASE}/slots",
-            headers={"Content-Type": "application/json"},
-            params={
-                "apiKey":      creds["api_key"],
-                "eventTypeId": creds["event_id"],
-                "startTime":   f"{date_str}T00:00:00.000Z",
-                "endTime":     f"{date_str}T23:59:59.000Z",
-            },
-            timeout=8,
-        )
-        resp.raise_for_status()
-        raw_slots = resp.json().get("data", {}).get("slots", {}).get(date_str, [])
-        slots = []
-        for s in raw_slots:
-            dt = datetime.fromisoformat(s["time"])
-            slots.append({"time": s["time"], "label": dt.strftime("%-I:%M %p")})
-        logger.info(f"[CAL] {len(slots)} slots for {date_str}")
-        return slots
+        async with httpx.AsyncClient(timeout=8.0) as client:
+            resp = await client.get(
+                f"{CAL_BASE}/slots",
+                params={
+                    "apiKey":      creds["api_key"],
+                    "eventTypeId": creds["event_id"],
+                    "startTime":   f"{date_str}T00:00:00.000Z",
+                    "endTime":     f"{date_str}T23:59:59.000Z",
+                },
+            )
+            resp.raise_for_status()
+            raw_slots = resp.json().get("data", {}).get("slots", {}).get(date_str, [])
+            
+            # Same-day filtering: Only show slots at least 1 hour in the future (#SameDay)
+            import pytz
+            ist = pytz.timezone("Asia/Kolkata")
+            now = datetime.now(ist)
+            
+            slots = []
+            for s in raw_slots:
+                dt = datetime.fromisoformat(s["time"]).astimezone(ist)
+                if date_str == now.strftime("%Y-%m-%d"):
+                    if dt < now + timedelta(hours=1):
+                        continue
+                
+                slots.append({"time": s["time"], "label": dt.strftime("%I:%M %p")})
+            
+            logger.info(f"[CAL] {len(slots)} slots for {date_str}")
+            return slots
     except Exception as e:
         logger.error(f"[CAL] get_available_slots error: {e}")
         return []
 
 
-def _get_slots_gcal(date_str: str, calendar_id: str, creds_file: str) -> list:
+async def _get_slots_gcal(date_str: str, calendar_id: str, creds_file: str) -> list:
     """
     Fetch busy slots from Google Calendar and compute free windows (#36).
     Requires: google-api-python-client, google-auth
@@ -102,15 +112,25 @@ def _get_slots_gcal(date_str: str, calendar_id: str, creds_file: str) -> list:
         be = datetime.fromisoformat(b["end"]).astimezone(ist)
         busy_ranges.append((bs, be))
 
+    # Same-day filtering
+    now = datetime.now(ist)
+    
     free_slots = []
     slot = day_start
     while slot < day_end:
         slot_end = slot + timedelta(minutes=30)
         is_busy = any(bs <= slot < be for bs, be in busy_ranges)
+        
+        # Only upcoming slots today
+        if date_str == now.strftime("%Y-%m-%d"):
+            if slot < now + timedelta(hours=1):
+                slot = slot_end
+                continue
+
         if not is_busy:
             free_slots.append({
                 "time":  slot.isoformat(),
-                "label": slot.strftime("%-I:%M %p"),
+                "label": slot.strftime("%I:%M %p"),
             })
         slot = slot_end
 
